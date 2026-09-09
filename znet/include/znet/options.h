@@ -28,6 +28,7 @@
 
 #include "znet/compat.h"
 #include "znet/compression.h"
+#include "znet/executor.h"
 #include "znet/inet_addr.h"
 #include "znet/types.h"
 
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <vector>
 
 namespace znet {
@@ -134,6 +136,17 @@ struct CommonOptions {
    * DecodeStats. Zero disables it.
    */
   uint32_t max_invalid_frames = 16;
+
+  /**
+   * @brief Where this session's packet handler runs. Null runs it on the
+   *        worker driving the session, which is the default.
+   *
+   * Set it to put dispatch on a thread the application owns, a game loop or a
+   * UI thread, instead of a network one. See HandlerExecutor for what it does
+   * and does not cover; events are not affected. A session can also be given
+   * its own with PeerSession::SetHandlerExecutor.
+   */
+  std::shared_ptr<HandlerExecutor> handler_executor;
 };
 
 /**

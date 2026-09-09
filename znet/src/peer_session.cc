@@ -58,6 +58,7 @@ PeerSession::PeerSession(std::shared_ptr<InetAddress> local_address,
       is_initiator ? CompressionType::None
                    : ResolveCompressionType(options_.common.compression);
   encryption_layer_.Initialize(is_initiator, options_.common.encryption);
+  SetHandlerExecutor(options_.common.handler_executor);
   if (self_managed) {
     task_.Run([this]() {
       while (IsAlive() && !task_.IsStopRequested()) {
@@ -87,6 +88,38 @@ bool PeerSession::Process() {
   }
   transport_layer_->Update();
   bool worked = false;
+  // a batch still out with the executor owns the handler and the decode side
+  // of the pipeline, and the application may be installing a replacement for
+  // either from in there. Nothing is pulled from the transport until it comes
+  // back, which is also what turns a slow consumer into backpressure on the
+  // sender instead of a queue that grows without bound. The upkeep further
+  // down still runs every pass: acks, retransmits and keepalives cannot wait
+  // out a frame of somebody else's.
+  if (!HasPendingBatch()) {
+    ReceiveAndDispatch(&worked);
+  }
+  // handlers above almost always answer, and Update() already ran, so without
+  // this their replies would wait out a tick and every round trip would cost
+  // two. A dead session drains anyway, to release what it queued rather than
+  // hold it until destruction. Who encodes is OutboundQueue's rule.
+  if (outbound_.ShouldEncodeInline() || !IsAlive()) {
+    worked = DrainOutbound() || worked;
+  }
+  if (IsAlive()) {
+    transport_layer_->Flush();
+  }
+  return worked;
+}
+
+void PeerSession::ReceiveAndDispatch(bool* worked) {
+  // the handshake dispatches inline whatever the application asked for: its
+  // handler is znet's own, and pacing a multi round trip exchange at an
+  // application's tick rate would show up as connect latency. Decided once
+  // here rather than per message: a handshake that settles inside this loop
+  // drops its handler as it does, so the loop stops below either way and the
+  // application's first packet waits for the next pass.
+  const bool defer = batch_ != nullptr && IsReady();
+  detail::BatchCollector collector(batch_.get());
   // drain what is already buffered rather than one message per tick, otherwise
   // throughput is capped at the caller's tick rate. The bound keeps one busy
   // session from starving the others sharing this worker.
@@ -104,7 +137,7 @@ bool PeerSession::Process() {
     if (!buffer) {
       break;
     }
-    worked = true;
+    *worked = true;
     ZNET_METRIC(metrics_.common.message_bytes_received += buffer->readable_bytes());
     buffer = pipeline_.Decode(std::move(buffer));
     if (!buffer) {
@@ -112,7 +145,8 @@ bool PeerSession::Process() {
     }
     ZNET_METRIC(metrics_.common.messages_received++);
     ZNET_METRIC(metrics_.common.payload_bytes_received += buffer->readable_bytes());
-    DecodeStats stats = pipeline_.Dispatch(buffer, *handler_);
+    DecodeStats stats = pipeline_.Dispatch(
+        buffer, defer ? static_cast<PacketHandlerBase&>(collector) : *handler_);
     if (stats.invalid_frames > 0) {
       invalid_frames_ += stats.invalid_frames;
       ZNET_METRIC(metrics_.common.invalid_frames += stats.invalid_frames);
@@ -127,17 +161,15 @@ bool PeerSession::Process() {
       }
     }
   }
-  // handlers above almost always answer, and Update() already ran, so without
-  // this their replies would wait out a tick and every round trip would cost
-  // two. A dead session drains anyway, to release what it queued rather than
-  // hold it until destruction. Who encodes is OutboundQueue's rule.
-  if (outbound_.ShouldEncodeInline() || !IsAlive()) {
-    worked = DrainOutbound() || worked;
+  // one submission for everything this pass decoded, rather than one per
+  // packet. Published even on a session that just died, so the application
+  // still sees what did arrive. The callable holds a single pointer, which
+  // every mainstream std::function stores without allocating; the batch keeps
+  // itself alive behind it.
+  if (batch_ && !batch_->empty()) {
+    detail::HandlerBatch* raw = batch_->Publish(batch_, handler_);
+    executor_->Submit([raw]() { raw->Run(); });
   }
-  if (IsAlive()) {
-    transport_layer_->Flush();
-  }
-  return worked;
 }
 
 Result PeerSession::Close(CloseOptions options) {

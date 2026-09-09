@@ -16,6 +16,8 @@ event callback.
   [what the crypto does and does not give you](https://github.com/teoncreative/znet/wiki/Encryption-and-Compression)
   before relying on it; it is not TLS and does not authenticate the peer.
 - ⚡ **Async connect**: non-blocking connections.
+- 🧵 **Handler thread control**: hand znet an executor and packet handlers run
+  on a thread you own, a game loop or a UI thread, instead of a network one.
 - 🛠 **Cross-platform**: Windows, Linux, macOS.
 
 ## Installation

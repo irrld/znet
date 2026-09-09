@@ -29,6 +29,8 @@ Tooling and docs
 - [ ] Sanitizers in CI (ASan/UBSan, TSan) behind a ZNET_SANITIZE option; CI is Release only, so the Buffer asserts never run there either.
 - [ ] Fuzz testing.
 - [ ] Document thread-safety guarantees for every public API.
+- [ ] HandlerExecutor covers packet dispatch only; events still fire on a network thread. The connect event is the reason: it is where the codec and handler go, and that state belongs to the worker. Splitting an event into a session-wiring half and an application half is the right shape, but nothing in the API says so. Worth either a documented pattern or a second, event-only hook that runs after the wiring.
+- [ ] HandlerExecutor stalls a session's reads while its batch is out, which is the backpressure story, but a server whose executor is one game tick then caps a session at kMaxReceivesPerProcess per tick. Fine for a game, possibly not for a busy server; a bounded number of batches in flight would trade ordering guarantees for throughput if that ever bites.
 - [ ] Proxy protocol v2 support.
 - [ ] Saving a packet buffer to a file.
 - [ ] More events; better error handling.

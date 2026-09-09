@@ -15,7 +15,9 @@
 #include "znet/codec.h"
 #include "znet/compat.h"
 #include "znet/compression.h"
+#include "znet/detail/handler_batch.h"
 #include "znet/encryption.h"
+#include "znet/executor.h"
 #include "znet/message_pipeline.h"
 #include "znet/options.h"
 #include "znet/outbound_queue.h"
@@ -41,6 +43,12 @@ namespace znet {
  * handler and the compression and encryption state belong to the worker
  * driving Process(), which is where queued packets are encoded, so SetCodec(),
  * SetHandler() and SetOutCompression() belong in an event or packet handler.
+ *
+ * With a HandlerExecutor installed the packet handler runs on the executor's
+ * thread instead. Those three setters stay legal from inside one: while a
+ * batch is out the worker pulls nothing from the transport and touches none of
+ * that state, so the two never overlap. Events are unaffected and still fire
+ * on a network thread.
  *
  * The class does not allow copy or move semantics to ensure each session
  * instance is unique.
@@ -168,6 +176,34 @@ class PeerSession {
    */
   void SetHandler(std::shared_ptr<PacketHandlerBase> handler) {
     handler_ = std::move(handler);
+  }
+
+  /**
+   * @brief Moves this session's packet dispatch onto an executor's thread.
+   *
+   * Overrides CommonOptions::handler_executor for this session. Set it before
+   * the session is handed to the application, or in its connect event, for the
+   * same reason SetHandler() belongs there. Null puts dispatch back on the
+   * worker.
+   *
+   * The handshake always dispatches on the worker whatever this says: its
+   * handler is znet's own, and pacing a multi round trip exchange at an
+   * application's tick rate would show up as connect latency.
+   */
+  void SetHandlerExecutor(std::shared_ptr<HandlerExecutor> executor) {
+    executor_ = std::move(executor);
+    batch_ = executor_ ? std::make_shared<detail::HandlerBatch>() : nullptr;
+  }
+
+  /**
+   * @brief Whether a batch of packets is still out with the executor.
+   *
+   * Internal: the session's owner checks it before releasing the handler, so
+   * a release cannot race the thread dispatching into it. Always false with
+   * no executor installed.
+   */
+  ZNET_NODISCARD bool HasPendingBatch() const {
+    return batch_ != nullptr && batch_->pending();
   }
 
   /**
@@ -359,6 +395,14 @@ class PeerSession {
    */
   bool EncodeAndSend(const std::shared_ptr<Packet>& packet, SendOptions options);
 
+  /**
+   * @brief The receive half of one Process() pass: pull, decode, dispatch.
+   *
+   * Split out because Process() skips it while a batch is out with the
+   * executor but must keep doing everything else.
+   */
+  void ReceiveAndDispatch(bool* worked);
+
  protected:
   SessionId id_;
   std::shared_ptr<InetAddress> local_address_;
@@ -368,6 +412,10 @@ class PeerSession {
   ConnectionType connection_type_;
 
   std::shared_ptr<PacketHandlerBase> handler_;
+  // both null unless the application asked for dispatch off the worker. The
+  // batch outlives the session when one is in flight; see HandlerBatch.
+  std::shared_ptr<HandlerExecutor> executor_;
+  std::shared_ptr<detail::HandlerBatch> batch_;
   std::unique_ptr<TransportLayer> transport_layer_;
   // must stay above encryption_layer_, whose constructor installs the handshake
   // codec through the session and so needs the pipeline already built. the
