@@ -226,11 +226,10 @@ void Server::CleanupAndProcessSessions(SessionMap& sessions) {
     if (item.second->IsAlive()) {
       continue;
     }
-    // a batch still out with a handler executor is dispatching into the very
-    // handler released below, on another thread. Leaving the session in the
-    // map for another tick costs nothing and means the application also sees
-    // the last packets before it is told the peer went.
-    if (item.second->HasPendingBatch()) {
+    // with a handler executor the application may not have seen the last
+    // packets yet. Leaving the session in the map for another tick costs
+    // nothing and means it does before it is told the peer went.
+    if (item.second->FinishDispatch()) {
       continue;
     }
     remove.emplace_back(item.first);

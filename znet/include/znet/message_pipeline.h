@@ -94,7 +94,8 @@ class MessagePipeline {
 
   ZNET_NODISCARD bool has_codec() const { return codec_ != nullptr; }
 
-  void SetCodec(std::shared_ptr<Codec> codec) { codec_ = std::move(codec); }
+  /** @brief Installs `codec` and leaves the previous one in its place. */
+  void SwapCodec(std::shared_ptr<Codec>& codec) { codec_.swap(codec); }
 
   ZNET_NODISCARD CompressionType out_compression() const {
     return out_compression_;

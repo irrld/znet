@@ -129,6 +129,8 @@ class Client : public Interface {
   std::shared_ptr<InetAddress> server_address_;
   std::unique_ptr<backends::ClientBackend> backend_;
   std::shared_ptr<PeerSession> client_session_;
+  // this side hung up, so nothing is owed to the application anymore
+  std::atomic<bool> leaving_{false};
 
   Task task_;
   Scheduler scheduler_{120};

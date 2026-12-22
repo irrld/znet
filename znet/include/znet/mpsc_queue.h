@@ -26,8 +26,9 @@ namespace znet {
  *
  * Vyukov's bounded MPMC ring, with the consumer side reduced to plain loads
  * and stores and a wake handshake added: Push() reports the depth it queued
- * behind and Empty() errs towards non-empty, so a producer and a sleeping
- * consumer cannot both decide the other will deal with a message. See both.
+ * behind and Empty(), after PublishCursor(), errs towards non-empty, so a
+ * producer and a sleeping consumer cannot both decide the other will deal with
+ * a message. See all three.
  *
  * Bounded and preallocated so the send path never enters the allocator, and so
  * capacity is itself the backpressure signal: a full ring refuses, where a
@@ -95,7 +96,7 @@ class MpscQueue {
       // read before publishing: the consumer can take this position the moment
       // the sequence store lands, leaving the cursor past it.
       //
-      // seq_cst, paired with Empty(). under acquire/release each side can miss
+      // seq_cst, paired with PublishCursor(). under acquire/release each side can miss
       // the other's last move, the producer assuming a drain is already coming
       // and the consumer assuming nothing is left, which parks the message for
       // a tick with both asleep. callers that wake nobody pass null.
@@ -137,21 +138,31 @@ class MpscQueue {
   }
 
   /**
-   * @brief Whether anything is queued, counting a position claimed but not yet
-   *        stored into.
+   * @brief Republishes the read cursor, the consumer's half of the wake
+   *        handshake. Consumer thread only.
    *
-   * The consumer's half of the wake handshake, the check it makes before it
-   * stops draining, so erring towards non-empty is deliberate. See Push()'s
-   * out_queued for the other half.
+   * Call it after the last Pop() and before giving up the consumer role, then
+   * check Empty(). It orders that check against a producer's claim: either the
+   * producer reads this cursor and knows it has to wake somebody, or Empty()
+   * sees its item. See Push()'s out_queued for the other half.
    *
-   * Consumer thread only, and not const: it republishes the read cursor, which
-   * is what orders this check against a producer's claim. A store rather than
-   * a standalone fence because GCC rejects std::atomic_thread_fence under
-   * -fsanitize=thread.
+   * A store rather than a standalone fence because GCC rejects
+   * std::atomic_thread_fence under -fsanitize=thread.
    */
-  ZNET_NODISCARD bool Empty() {
+  void PublishCursor() {
+    dequeue_.value.store(dequeue_.value.load(std::memory_order_relaxed),
+                         std::memory_order_seq_cst);
+  }
+
+  /**
+   * @brief Whether nothing is queued, counting a position claimed but not yet
+   *        stored into as something. Any thread.
+   *
+   * Only reads, so it is safe once another thread may have become the
+   * consumer. Errs towards non-empty, which costs a wake and no more.
+   */
+  ZNET_NODISCARD bool Empty() const {
     const size_t head = dequeue_.value.load(std::memory_order_relaxed);
-    dequeue_.value.store(head, std::memory_order_seq_cst);
     return enqueue_.value.load(std::memory_order_seq_cst) == head;
   }
 

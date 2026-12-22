@@ -76,6 +76,10 @@ std::shared_ptr<Buffer> TCPTransportLayer::Receive() {
     return new_buffer;
   }
 
+  if (IsClosed()) {
+    return nullptr;
+  }
+
   // ReadBuffer() compacted, so everything past the write cursor is free to
   // append into. A partial frame can never fill the reservation (see the
   // oversize check), so there is always room to make progress.

@@ -14,6 +14,7 @@
 
 #include "znet/compat.h"
 #include "znet/inet_addr.h"
+#include "znet/p2p/relay_token.h"
 
 #include <chrono>
 #include <cstdint>
@@ -97,9 +98,9 @@ inline std::string GetNatTypeString(NatType type) {
 struct Candidate {
   CandidateType type = CandidateType::Host;
   std::shared_ptr<InetAddress> address;
-  /** @brief Relayed only: the allocation's token, which the punch presents
-   *         to the relay when it binds. Zero for the other types. */
-  uint64_t relay_token = 0;
+  /** @brief Relayed only: this peer's token for the pairing, which the punch
+   *         presents to the relay when it binds. Empty for the other types. */
+  RelayToken relay_token;
 };
 
 /**

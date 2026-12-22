@@ -94,8 +94,8 @@ enum class ZDTOfflineMsg : uint8_t {
   Punch = 0x09,  // P2P NAT hole-punch keepalive (not part of the client/server flow)
   // between a peer and a p2p::Relay; none of these appear in the
   // client/server flow either. See znet/p2p/traversal_server.h.
-  RelayBind = 0x0A,   // peer -> relay: token(8)
-  RelayBound = 0x0B,  // relay -> peer: token(8), channel(4)
+  RelayBind = 0x0A,   // peer -> relay: token(51), see relay_token.h
+  RelayBound = 0x0B,  // relay -> peer: end of the token(8), channel(4)
   Reflect = 0x0C,     // peer -> relay: nonce(8), padded to kZDTReflectSize
   Reflected = 0x0D,   // relay -> peer: nonce(8), observed address
   // connection migration: confirm a peer really moved to a new address

@@ -561,11 +561,11 @@ struct RawClient {
 };
 
 p2p::Candidate Cand(p2p::CandidateType type, const std::string& host,
-                    PortNumber port, uint64_t token = 0) {
+                    PortNumber port, uint8_t token = 0) {
   p2p::Candidate candidate;
   candidate.type = type;
   candidate.address = InetAddress::from(host, port);
-  candidate.relay_token = token;
+  candidate.relay_token.bytes.fill(token);
   return candidate;
 }
 
@@ -710,14 +710,14 @@ TEST(RendezvousExchange, ARelayIsOfferedToBothSides) {
   const auto to_b = b.Offered();
   ASSERT_EQ(to_a.size(), 2u);
   ASSERT_EQ(to_b.size(), 2u);
-  // the same port and token for both, last in the list, on this host
+  // the same port and a token each, last in the list, on this host
   EXPECT_EQ(to_a.back().type, p2p::CandidateType::Relayed);
   EXPECT_EQ(to_b.back().type, p2p::CandidateType::Relayed);
   EXPECT_TRUE(p2p::IsUnspecifiedHost(*to_a.back().address));
   EXPECT_EQ(to_a.back().address->port(), to_b.back().address->port());
-  EXPECT_EQ(to_a.back().relay_token, to_b.back().relay_token);
-  EXPECT_NE(to_a.back().relay_token, 0u);
-  EXPECT_EQ(rendezvous.traversal()->relay()->allocation_count(), 1u);
+  EXPECT_NE(to_a.back().relay_token, to_b.back().relay_token);
+  EXPECT_FALSE(to_a.back().relay_token.empty());
+  EXPECT_FALSE(to_b.back().relay_token.empty());
   a.client.Disconnect();
   b.client.Disconnect();
   rendezvous.Stop();
@@ -799,7 +799,7 @@ TEST(RendezvousProtocol, OfferRoundTripsARelayedToken) {
   packet->punch_id_ = 0x1122334455667788ULL;
   packet->connection_type_ = ConnectionType::ZDT;
   packet->candidates_.push_back(Cand(p2p::CandidateType::Reflexive, "198.51.100.7", 7000));
-  packet->candidates_.push_back(Cand(p2p::CandidateType::Relayed, "0.0.0.0", 30001, 0xabcdefULL));
+  packet->candidates_.push_back(Cand(p2p::CandidateType::Relayed, "0.0.0.0", 30001, 0xab));
 
   p2p::PunchOfferSerializer serializer;
   auto buffer = std::make_shared<Buffer>(Endianness::BigEndian);
@@ -811,9 +811,10 @@ TEST(RendezvousProtocol, OfferRoundTripsARelayedToken) {
   EXPECT_EQ(back->punch_id_, 0x1122334455667788ULL);
   EXPECT_EQ(back->connection_type_, ConnectionType::ZDT);
   ASSERT_EQ(back->candidates_.size(), 2u);
-  EXPECT_EQ(back->candidates_[0].relay_token, 0u);
+  EXPECT_TRUE(back->candidates_[0].relay_token.empty());
   EXPECT_EQ(back->candidates_[1].type, p2p::CandidateType::Relayed);
-  EXPECT_EQ(back->candidates_[1].relay_token, 0xabcdefULL);
+  EXPECT_EQ(back->candidates_[1].relay_token,
+            packet->candidates_[1].relay_token);
   EXPECT_TRUE(p2p::IsUnspecifiedHost(*back->candidates_[1].address));
   EXPECT_EQ(back->candidates_[1].address->port(), 30001);
 }

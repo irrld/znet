@@ -62,15 +62,16 @@ Buffer BuildIncompatibleVersion(uint64_t local_guid) {
   return bad;
 }
 
-Buffer BuildRelayBind(uint64_t token) {
+Buffer BuildRelayBind(const RelayToken& token) {
   Buffer bind = BuildOffline(ZDTOfflineMsg::RelayBind);
-  bind.WriteInt<uint64_t>(token);
+  bind.Write(token.bytes.data(), token.bytes.size());
   return bind;
 }
 
-Buffer BuildRelayBound(uint64_t token, uint32_t channel) {
+Buffer BuildRelayBound(const RelayToken& token, uint32_t channel) {
+  // never more than the bind that asked for it, so nothing is amplified
   Buffer bound = BuildOffline(ZDTOfflineMsg::RelayBound);
-  bound.WriteInt<uint64_t>(token);
+  bound.WriteInt<uint64_t>(token.tag());
   bound.WriteInt<uint32_t>(channel);
   return bound;
 }
@@ -192,13 +193,13 @@ void ZDTPunch::OnRelayBound(const InetAddress& from, Buffer& in) {
   if (in.readable_bytes() < sizeof(uint64_t) + sizeof(uint32_t)) {
     return;
   }
-  const uint64_t token = in.ReadInt<uint64_t>();
+  const uint64_t tag = in.ReadInt<uint64_t>();
   const uint32_t channel = in.ReadInt<uint32_t>();
   if (channel == 0 || channel > kZDTMaxRelayChannel) {
     return;
   }
   for (auto& relay : relays_) {
-    if (relay.candidate.relay_token == token &&
+    if (relay.candidate.relay_token.tag() == tag &&
         *relay.candidate.address == from) {
       if (relay.channel == 0) {
         ZNET_LOG_INFO("ZDT punch {}: bound at relay {} on channel {}",

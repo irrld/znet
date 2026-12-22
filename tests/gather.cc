@@ -66,7 +66,7 @@ TEST(LocalCandidates, EveryAddressCarriesThePort) {
   for (const auto& candidate : candidates) {
     EXPECT_EQ(candidate.type, p2p::CandidateType::Host);
     EXPECT_EQ(candidate.address->port(), 4242);
-    EXPECT_EQ(candidate.relay_token, 0u);
+    EXPECT_TRUE(candidate.relay_token.empty());
   }
 }
 

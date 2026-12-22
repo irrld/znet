@@ -79,6 +79,7 @@ Result Client::Connect() {
   }
 
   client_session_ = backend_->client_session();
+  leaving_.store(false);
   // takes over the session's wake callback too, so start it before the session
   // reaches the application
   encoder_.Start(client_session_, [signal]() { signal->Raise(); });
@@ -141,6 +142,14 @@ Result Client::Connect() {
       client_session_->Process();
       rest_of_tick();
     }
+    // a handler executor may still owe the application the last packets, which
+    // belong before the event. Not when this side hung up: the thread that did
+    // may be the executor's, about to wait for this one.
+    while (!task_.IsStopRequested() && !leaving_.load() &&
+           client_session_->FinishDispatch()) {
+      scheduler_.Start();
+      rest_of_tick();
+    }
     ZNET_LOG_DEBUG("Disconnected from the server.");
     ClientDisconnectedFromServerEvent disconnected_event{client_session_};
     event_callback()(disconnected_event);
@@ -156,6 +165,7 @@ Result Client::Disconnect(CloseOptions options) {
   if (!client_session_) {
     return Result::Failure;
   }
+  leaving_.store(true);
   Result result = client_session_->Close(options);
   signal_->Raise();  // sleeping out a tick; do not make it wait
   encoder_.Stop();
@@ -166,7 +176,10 @@ void Client::ReleaseSession() {
   if (!client_session_ || client_session_->IsAlive()) {
     return;
   }
-  // joined first: the loop may still be dispatching on the dead session
+  // joined first: the loop may still be dispatching on the dead session. Asked
+  // to stop because it may be waiting for this very thread to run a batch.
+  task_.RequestStop();
+  signal_->Raise();
   task_.Wait();
   client_session_->ReleaseHandler();
   client_session_ = nullptr;

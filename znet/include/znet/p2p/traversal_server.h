@@ -15,16 +15,19 @@
 #include "znet/compat.h"
 #include "znet/inet_addr.h"
 #include "znet/metrics.h"
+#include "znet/p2p/relay_token.h"
 #include "znet/task.h"
 #include "znet/types.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct sockaddr;
 
@@ -48,16 +51,20 @@ struct ReflectorMetrics {
 /** @brief What a Relay counts. Experimental with the rest of traversal, which
  *         is why it does not live in metrics.h. */
 struct RelayMetrics {
-  uint64_t allocations_active = 0;  /**< Sampled, not accumulated. */
+  /** @brief Pairings with at least one side bound. Sampled, not accumulated. */
+  uint64_t allocations_active = 0;
   uint64_t allocations_total = 0;
-  uint64_t allocations_expired = 0;  /**< Freed unbound, idle, or by Free(). */
+  uint64_t allocations_expired = 0;  /**< Freed half bound, idle, or by Free(). */
   uint64_t binds_accepted = 0;
-  uint64_t binds_refused = 0;  /**< Wrong token, or both slots taken. */
+  /** @brief A token that is forged, expired or for another relay, a side
+   *         that is taken, or no room for another pairing. */
+  uint64_t binds_refused = 0;
   uint64_t datagrams_relayed = 0;
   uint64_t bytes_relayed = 0;
   /** @brief Unknown channel, a source that never bound, nobody bound on the
    *         other side yet, or a datagram that was neither a bind nor a relay. */
   uint64_t datagrams_dropped = 0;
+  uint64_t datagrams_limited = 0;  /**< Dropped over a pairing's limit. */
 };
 
 /** @brief What a Reflector answers with and how hard it is throttled. */
@@ -70,14 +77,24 @@ struct ReflectorConfig {
 
 /** @brief What a Relay holds and when it frees pairings. */
 struct RelayConfig {
-  /** @brief An allocation nobody has bound both sides of is freed after
-   *         this. */
+  /** @brief Names this relay in tokens. A broker that signs them itself has to
+   *         use the same one. */
+  std::string id;
+  /** @brief What tokens are checked with. Left empty, the relay makes a key of
+   *         its own and only Allocate() can open pairings. */
+  RelayKeys keys;
+  /** @brief How long the tokens from Allocate() can be used to bind. */
+  std::chrono::seconds token_lifetime{60};
+  /** @brief A pairing the second side has not joined is freed after this. */
   std::chrono::milliseconds bind_timeout{15000};
-  /** @brief A bound allocation with no traffic is freed after this. ZDT
+  /** @brief A complete pairing with no traffic is freed after this. ZDT
    *         keepalives keep a live session well inside it. */
   std::chrono::milliseconds idle_timeout{30000};
-  /** @brief Allocate() refuses with Result::ServerFull beyond this. */
+  /** @brief Pairings beyond this are refused. */
   size_t max_allocations = 4096;
+  /** @brief Caps every pairing, both directions together, whatever its token
+   *         allows. Zero leaves it to the token. */
+  uint32_t max_kbps_per_pairing = 0;
 };
 
 /** @brief What a TraversalServer listens on and which halves it runs. */
@@ -131,21 +148,25 @@ class Reflector {
  *        each pairing, told apart by a channel header. The fallback for two
  *        peers that cannot punch.
  *
- * A broker (RendezvousServer, or one of your own) calls Allocate() when it
- * pairs two peers and hands both the same token as a Relayed candidate at the
- * server's address(). Each peer sends RelayBind with the token from its punch
- * socket until RelayBound comes back naming the pairing's channel; from then on
- * everything either sends wrapped in that channel's header is forwarded to the
- * other, header and all. Nothing inside is touched, so the ZDT handshake and
+ * A broker signs a pair of tokens when it pairs two peers and hands each one as
+ * a Relayed candidate at the relay's address. Next to the broker Allocate() does
+ * that; a broker elsewhere shares RelayConfig::keys and signs with
+ * RelayKeys::SignPair, and never has to talk to the relay. Each peer sends
+ * RelayBind with its token from its punch socket until RelayBound comes back
+ * naming the pairing's channel. The first valid bind opens the pairing. From
+ * then on everything either sends wrapped in that channel's header is forwarded
+ * to the other, header and all. Nothing inside is touched, so the ZDT handshake and
  * the session encryption run through it exactly as they would directly, and the
  * relay holds nothing that decrypts: it reads the four-byte header, and the
  * offline header of a bind.
  *
- * What keeps it safe: a random 64-bit token per allocation, exactly two sources
- * per pairing (a third is refused), nothing forwarded from a source that did
- * not bind that pairing, binds and replies never forwarded, allocations that
- * nobody binds or that go idle freed on their timers, and a cap on how many
- * exist.
+ * What keeps it safe: tokens nobody can make without the key, good for one side
+ * of one pairing on one relay for a short time, a side that stays with the
+ * first address that took it, nothing forwarded from a source that did not bind
+ * that pairing, binds and replies never forwarded, pairings that stay half
+ * bound or go idle freed on their timers, a limit on how much one may carry and
+ * a cap on how many exist. Over the limit a pairing behaves like a slow link: a
+ * short queue, whose delay tells the peers to slow down, then loss.
  *
  * What keeps it cheap: a forwarded datagram costs a recvfrom into a stack
  * buffer, a hash lookup on the channel, a compare against two addresses and one
@@ -156,34 +177,27 @@ class Reflector {
  */
 class Relay {
  public:
-  /** @brief One pairing: the channel its datagrams carry and the token both
-   *         peers bind with. The token is what the broker hands out; peers
-   *         learn the channel when they bind. */
-  struct Allocation {
-    uint32_t channel = 0;
-    uint64_t token = 0;
-  };
-
   explicit Relay(const RelayConfig& config);
   ~Relay();
   Relay(const Relay&) = delete;
 
   /**
-   * @brief Opens one pairing. Any thread.
+   * @brief Signs the tokens for one pairing. Any thread. Takes no room until
+   *        a peer binds.
    *
    * @return Success with `out` filled; ServerFull at max_allocations;
    *         AlreadyStopped before the server started.
    */
-  Result Allocate(Allocation& out);
+  Result Allocate(RelayPairing& out);
 
   /**
-   * @brief Frees one allocation before its timers would, e.g. when the broker
-   *        knows the pairing is over. Any thread. PeerNotFound when no
-   *        allocation has that channel.
+   * @brief Frees one pairing before its timers would, e.g. when the broker
+   *        knows it is over. Any thread. PeerNotFound when nobody has bound
+   *        it. Its tokens could open it again until they expire.
    */
-  Result Free(uint32_t channel);
+  Result Free(const RelayPairingId& pairing);
 
-  /** @brief Live allocations, bound or not. */
+  /** @brief Pairings with at least one side bound. */
   ZNET_NODISCARD size_t allocation_count() const;
 
   /** @brief A snapshot of the counters. Zeroed with metrics compiled out. */
@@ -199,10 +213,20 @@ class Relay {
     SockLen length = 0;                          // zero until bound
   };
 
-  struct Pairing {
+  // a datagram held back by its pairing's limit
+  struct Delayed {
     uint32_t channel = 0;
-    uint64_t token = 0;
-    Slot slots[2];
+    RelayPairingId pairing{};  // the channel may be somebody else's by then
+    int to = 0;
+    std::vector<uint8_t> data;
+  };
+
+  struct Pairing {
+    RelayPairingId id{};
+    Slot slots[2];  // by the side their tokens name
+    double bytes_per_second = 0;  // zero for no limit
+    // when everything it sent so far has had its time on the link
+    std::chrono::steady_clock::time_point paid_until;
     std::chrono::steady_clock::time_point created;
     std::chrono::steady_clock::time_point last_traffic;
   };
@@ -219,6 +243,18 @@ class Relay {
   // a datagram that was neither a bind nor a relay: counts one drop
   void OnUnrecognized();
   void Expire(std::chrono::steady_clock::time_point now);
+  // the channel of a pairing, opened if this is its first bind; zero when
+  // there is no room. Caller holds mutex_
+  uint32_t Open(const RelayGrant& grant,
+                std::chrono::steady_clock::time_point now);
+  // when a datagram may leave under the pairing's limit, `now` if at once.
+  // False when too many wait already
+  static bool Schedule(Pairing& pairing, size_t len,
+                       std::chrono::steady_clock::time_point now,
+                       std::chrono::steady_clock::time_point& due);
+  // sends what has waited long enough
+  void SendDelayed(backends::UDPSocket& socket,
+                   std::chrono::steady_clock::time_point now);
   // drops one pairing; caller holds mutex_
   void Release(uint32_t channel, const char* why);
 
@@ -229,8 +265,11 @@ class Relay {
   // and the readers come from any thread
   mutable std::mutex mutex_;
   std::unordered_map<uint32_t, Pairing> pairings_;
-  std::unordered_map<uint64_t, uint32_t> channels_by_token_;
+  std::map<RelayPairingId, uint32_t> channels_by_id_;
   uint32_t next_channel_ = 1;
+  // by due time, touched by the server's loop only
+  std::multimap<std::chrono::steady_clock::time_point, Delayed> delayed_;
+  size_t delayed_bytes_ = 0;
   RelayMetrics metrics_;
 };
 

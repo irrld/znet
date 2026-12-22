@@ -60,24 +60,26 @@ std::shared_ptr<OfferPacket> OfferFor(const Waiting& other, uint64_t punch_id,
 void Pair(const Waiting& x, const Waiting& y) {
   // one pairing for the two; a broker that cannot allocate still offers the
   // direct candidates and lets the punch try its luck
-  p2p::Candidate relayed;
-  const p2p::Candidate* relayed_ptr = nullptr;
-  p2p::Relay::Allocation allocation;
-  if (traversal_ && traversal_->relay()->Allocate(allocation) == Result::Success) {
-    relayed.type = p2p::CandidateType::Relayed;
-    relayed.address = traversal_endpoint_;
-    relayed.relay_token = allocation.token;
-    relayed_ptr = &relayed;
+  p2p::Candidate relayed[2];
+  p2p::RelayPairing pairing;
+  const bool has_relay =
+      traversal_ && traversal_->relay()->Allocate(pairing) == Result::Success;
+  if (has_relay) {
+    for (size_t side = 0; side < 2; side++) {
+      relayed[side].type = p2p::CandidateType::Relayed;
+      relayed[side].address = traversal_endpoint_;
+      relayed[side].relay_token = pairing.tokens[side];
+    }
   }
   // both sides derive the tiebreak from this id, so it must be the same
   const uint64_t punch_id = punch_ids_();
-  x.session->SendPacket(OfferFor(y, punch_id, relayed_ptr));
-  y.session->SendPacket(OfferFor(x, punch_id, relayed_ptr));
+  x.session->SendPacket(OfferFor(y, punch_id, has_relay ? &relayed[0] : nullptr));
+  y.session->SendPacket(OfferFor(x, punch_id, has_relay ? &relayed[1] : nullptr));
   ZNET_LOG_INFO("Paired {} with {} (punch id {}, relay {})", x.name, y.name,
-                punch_id, relayed_ptr ? "yes" : "no");
+                punch_id, has_relay ? "yes" : "no");
   // the pairing frees itself once the peers stop using it, or never bind it;
   // a broker that learns the game ended earlier calls
-  // traversal_->relay()->Free(allocation.channel)
+  // traversal_->relay()->Free(pairing.id)
 }
 
 class BrokerHandler : public PacketHandler<BrokerHandler, HelloPacket> {

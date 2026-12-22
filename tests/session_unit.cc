@@ -90,6 +90,17 @@ TEST(MpscQueueTest, EmptyTracksContents) {
   EXPECT_TRUE(q.Empty());
 }
 
+// Empty() is asked after the consumer role was given up, when another thread
+// may be moving the cursor. Writing it back then once lost a step and left the
+// queue stuck for good, so it has to stay callable on a const queue.
+TEST(MpscQueueTest, EmptyOnlyReads) {
+  MpscQueue<int> q(8);
+  const MpscQueue<int>& view = q;
+  EXPECT_TRUE(view.Empty());
+  ASSERT_TRUE(q.Push(1));
+  EXPECT_FALSE(view.Empty());
+}
+
 TEST(MpscQueueTest, DrainToTakesEverythingOldestFirst) {
   MpscQueue<int> q(16);
   for (int i = 0; i < 5; i++) {

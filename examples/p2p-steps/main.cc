@@ -199,17 +199,19 @@ int main(int argc, char* argv[]) {
   std::vector<p2p::Candidate> b_candidates =
       GatherSync(b, "b", traversal.address());
 
-  // A broker allocates one pairing for the two and hands both the same
-  // token; the server's address plus that token is the Relayed candidate.
-  p2p::Relay::Allocation allocation;
-  if ((result = traversal.relay()->Allocate(allocation)) != Result::Success) {
+  // A broker signs one pairing for the two and hands each its own token; the
+  // server's address plus that token is the Relayed candidate.
+  p2p::RelayPairing pairing;
+  if ((result = traversal.relay()->Allocate(pairing)) != Result::Success) {
     ZNET_LOG_ERROR("No relay pairing: {}", GetResultString(result));
     return 1;
   }
-  p2p::Candidate relayed;
-  relayed.type = p2p::CandidateType::Relayed;
-  relayed.address = traversal.address();
-  relayed.relay_token = allocation.token;
+  p2p::Candidate relayed[2];
+  for (size_t side = 0; side < 2; side++) {
+    relayed[side].type = p2p::CandidateType::Relayed;
+    relayed[side].address = traversal.address();
+    relayed[side].relay_token = pairing.tokens[side];
+  }
 
   // The broker also picks the punch id; IsInitiator turns it into the
   // tiebreak, so exactly one side initiates.
@@ -219,10 +221,12 @@ int main(int argc, char* argv[]) {
   auto codec = std::make_shared<Codec>();
   codec->Add(kPacketNote, std::make_unique<NoteSerializer>());
   auto a_future = StartPunch(
-      a, "a", OfferFor(b_candidates, relayed, punch_id, a_initiates, force_relay),
+      a, "a", OfferFor(b_candidates, relayed[0], punch_id, a_initiates,
+                       force_relay),
       codec);
   auto b_future = StartPunch(
-      b, "b", OfferFor(a_candidates, relayed, punch_id, !a_initiates, force_relay),
+      b, "b", OfferFor(a_candidates, relayed[1], punch_id, !a_initiates,
+                       force_relay),
       codec);
   std::shared_ptr<PeerSession> a_session = a_future.get();
   std::shared_ptr<PeerSession> b_session = b_future.get();
@@ -246,7 +250,7 @@ int main(int argc, char* argv[]) {
   a.Stop();
   b.Stop();
   // a broker that knows the pairing is over frees it; otherwise its timers do
-  traversal.relay()->Free(allocation.channel);
+  traversal.relay()->Free(pairing.id);
   traversal.Stop();
   Cleanup();
   return notes_received_ == 2 ? 0 : 1;

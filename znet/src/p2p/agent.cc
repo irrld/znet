@@ -108,6 +108,10 @@ void Agent::Stop() {
     item.second.session->ReleaseHandler();
   }
   routes_.clear();
+  for (auto& session : finishing_) {
+    session->ReleaseHandler();
+  }
+  finishing_.clear();
   session_count_.store(0);
   if (socket_) {
     socket_->Close();
@@ -143,7 +147,7 @@ void Agent::Punch(PunchOffer offer, PunchCallback on_done) {
     if (!candidate.address || !candidate.address->is_valid()) {
       refusal = Result::InvalidAddress;
     } else if (candidate.type == CandidateType::Relayed &&
-               candidate.relay_token == 0) {
+               candidate.relay_token.empty()) {
       // a relay never accepts it, so the punch would only ever time out;
       // a broker that forgot the token deserves to hear so at once
       refusal = Result::InvalidArgument;
@@ -384,8 +388,8 @@ bool Agent::ProcessSessions() {
     if (!session->IsAlive()) {
       // dying before the handshake finished is a failed punch to whoever asked
       ResolveWaiters(route, Result::CannotConnect);
-      // the same teardown a server worker does; see CleanupAndProcessSessions
-      session->ReleaseHandler();
+      // off the routes at once, so the address is free for another punch
+      finishing_.push_back(std::move(session));
       it = routes_.erase(it);
       continue;
     }
@@ -409,6 +413,15 @@ bool Agent::ProcessSessions() {
     ++it;
   }
   session_count_.store(routes_.size(), std::memory_order_relaxed);
+  // the same teardown a server worker does; see CleanupAndProcessSessions
+  for (auto it = finishing_.begin(); it != finishing_.end();) {
+    if ((*it)->FinishDispatch()) {
+      ++it;
+      continue;
+    }
+    (*it)->ReleaseHandler();
+    it = finishing_.erase(it);
+  }
   return any;
 }
 

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <utility>
 
 namespace znet {
@@ -85,7 +86,7 @@ class OutboundQueue {
   bool Drain(EncodeFn&& encode) {
     // whoever takes the claim encodes; whoever does not returns rather than
     // waiting, so no thread blocks here.
-    if (encoding_.exchange(true, std::memory_order_acquire)) {
+    if (encoding_.exchange(true, std::memory_order_seq_cst)) {
       return false;
     }
     bool encoded = false;
@@ -99,14 +100,25 @@ class OutboundQueue {
         encoded = true;
       }
     }
-    encoding_.store(false, std::memory_order_release);
-    // a packet pushed between the last Pop() and the release raised no wake of
-    // its own, its producer having seen a non-zero count, so nudge here rather
-    // than let it wait out a tick.
-    if (!queue_.Empty() && wake_) {
-      wake_();
-    }
+    Release();
     return encoded;
+  }
+
+  /**
+   * @brief Runs `change` while nobody is encoding. Any thread but one that is
+   *        inside Drain().
+   *
+   * For what the encoder reads without a lock, the codec and the compression
+   * type. Waits out a drain in progress, so it is for the occasional change of
+   * protocol phase and not for a hot path.
+   */
+  template <typename ChangeFn>
+  void WhileIdle(ChangeFn&& change) {
+    while (encoding_.exchange(true, std::memory_order_seq_cst)) {
+      std::this_thread::yield();
+    }
+    change();
+    Release();
   }
 
   /**
@@ -144,6 +156,22 @@ class OutboundQueue {
   ZNET_NODISCARD size_t capacity() const { return queue_.capacity(); }
 
  private:
+  /**
+   * @brief Gives up the claim, and wakes whoever drains if anything is left.
+   *
+   * A packet pushed between the last Pop() and here raised no wake of its own,
+   * its producer having seen a non-zero count, and a thread it did wake may
+   * have found the claim still taken. The cursor has to be published before
+   * the claim goes, since the next holder moves it; past that, only reads.
+   */
+  void Release() {
+    queue_.PublishCursor();
+    encoding_.store(false, std::memory_order_seq_cst);
+    if (!queue_.Empty() && wake_) {
+      wake_();
+    }
+  }
+
   // queue depth up to which the worker encodes even when a dedicated encoder
   // exists. One message is the latency case, and handing it to another thread
   // costs a wake to save nothing.

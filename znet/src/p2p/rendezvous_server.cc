@@ -392,19 +392,21 @@ void RendezvousServer::TryPair(const std::shared_ptr<PeerSession>& session,
   other_data->paired_with.insert(data->peer_name);
   const uint64_t punch_id = punch_id_rng_();
 
-  // one relay pairing for the two, the same token on both sides; only ZDT
+  // one relay pairing for the two, each with its own side's token; only ZDT
   // can use it
-  Candidate relayed;
-  const Candidate* relayed_ptr = nullptr;
+  Candidate relayed[2];
+  bool has_relay = false;
   Relay* relay = traversal_ ? traversal_->relay() : nullptr;
   if (relay && config_.punch_connection_type == ConnectionType::ZDT) {
-    Relay::Allocation allocation;
-    const Result result = relay->Allocate(allocation);
+    RelayPairing pairing;
+    const Result result = relay->Allocate(pairing);
     if (result == Result::Success) {
-      relayed.type = CandidateType::Relayed;
-      relayed.address = TraversalEndpoint(traversal_->address()->port());
-      relayed.relay_token = allocation.token;
-      relayed_ptr = &relayed;
+      for (size_t side = 0; side < 2; side++) {
+        relayed[side].type = CandidateType::Relayed;
+        relayed[side].address = TraversalEndpoint(traversal_->address()->port());
+        relayed[side].relay_token = pairing.tokens[side];
+      }
+      has_relay = true;
     } else {
       ZNET_LOG_WARN("No relay for {} and {}: {}; offering direct only.",
                     data->peer_name, other_data->peer_name,
@@ -416,14 +418,14 @@ void RendezvousServer::TryPair(const std::shared_ptr<PeerSession>& session,
   offer->target_peer_ = other_data->peer_name;
   offer->punch_id_ = punch_id;
   offer->connection_type_ = config_.punch_connection_type;
-  offer->candidates_ = OfferCandidates(*other_data, relayed_ptr);
+  offer->candidates_ = OfferCandidates(*other_data, has_relay ? &relayed[0] : nullptr);
   session->SendPacket(offer);
 
   offer = std::make_shared<PunchOfferPacket>();
   offer->target_peer_ = data->peer_name;
   offer->punch_id_ = punch_id;
   offer->connection_type_ = config_.punch_connection_type;
-  offer->candidates_ = OfferCandidates(*data, relayed_ptr);
+  offer->candidates_ = OfferCandidates(*data, has_relay ? &relayed[1] : nullptr);
   other_data->session->SendPacket(offer);
 }
 

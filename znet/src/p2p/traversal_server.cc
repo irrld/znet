@@ -19,6 +19,7 @@
 #include "znet/logger.h"
 #include "znet/p2p/internal/zdt_punch.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace znet {
@@ -37,14 +38,31 @@ const sockaddr* AsSockaddr(const unsigned char* bytes) {
   return reinterpret_cast<const sockaddr*>(bytes);
 }
 
-// the RelayBind token, or 0 when `data` is not a well-formed bind
-uint64_t BindToken(const uint8_t* data, size_t len) {
+// false when `data` is not a well-formed bind
+bool ReadBind(const uint8_t* data, size_t len, RelayToken& out) {
   ZDTOfflineMsg id;
-  if (len < kZDTOfflineHeaderSize + sizeof(uint64_t) ||
+  if (len < kZDTOfflineHeaderSize + kRelayTokenSize ||
       !PeekOfflineHeader(data, len, id) || id != ZDTOfflineMsg::RelayBind) {
-    return 0;
+    return false;
   }
-  return ReadBigEndian64(data + kZDTOfflineHeaderSize);
+  std::memcpy(out.bytes.data(), data + kZDTOfflineHeaderSize, kRelayTokenSize);
+  return true;
+}
+
+// what a limited pairing may send ahead of its rate, and how much more may
+// wait for its turn. Both leave room for a few datagrams at any rate.
+constexpr double kBurstSeconds = 0.25;
+constexpr double kQueueSeconds = 0.25;
+constexpr double kMinBurstBytes = 8 * 1024;
+constexpr double kMinQueueBytes = 4 * 1024;
+// for all pairings together
+constexpr size_t kMaxDelayedBytes = 64 * 1024 * 1024;
+// how often the loop looks at the queue while there is one
+constexpr std::chrono::milliseconds kDelayedTick{1};
+
+clock::duration ToDuration(double seconds) {
+  return std::chrono::duration_cast<clock::duration>(
+      std::chrono::duration<double>(seconds));
 }
 
 }  // namespace
@@ -106,6 +124,9 @@ Relay::Relay(const RelayConfig& config) : config_(config) {
 Relay::~Relay() = default;
 
 void Relay::Start() {
+  if (config_.keys.empty()) {
+    config_.keys = RelayKeys::Random();
+  }
   running_.store(true);
 }
 
@@ -113,52 +134,100 @@ void Relay::Stop() {
   running_.store(false);
   std::lock_guard<std::mutex> lock(mutex_);
   pairings_.clear();
-  channels_by_token_.clear();
+  channels_by_id_.clear();
+  delayed_.clear();
+  delayed_bytes_ = 0;
 }
 
-Result Relay::Allocate(Allocation& out) {
-  std::lock_guard<std::mutex> lock(mutex_);
+Result Relay::Allocate(RelayPairing& out) {
   if (!running_.load()) {
     return Result::AlreadyStopped;
   }
-  if (pairings_.size() >= config_.max_allocations) {
+  if (allocation_count() >= config_.max_allocations) {
     return Result::ServerFull;
   }
-  Pairing pairing;
+  out = config_.keys.SignPair(config_.id, config_.token_lifetime);
+  return Result::Success;
+}
+
+Result Relay::Free(const RelayPairingId& pairing) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = channels_by_id_.find(pairing);
+  if (it == channels_by_id_.end()) {
+    return Result::PeerNotFound;
+  }
+  Release(it->second, "freed");
+  return Result::Success;
+}
+
+uint32_t Relay::Open(const RelayGrant& grant, clock::time_point now) {
+  if (pairings_.size() >= config_.max_allocations) {
+    return 0;
+  }
   // the next free channel; the cap keeps this walk short
   while (pairings_.count(next_channel_) != 0) {
     next_channel_ = next_channel_ == kZDTMaxRelayChannel ? 1 : next_channel_ + 1;
   }
-  pairing.channel = next_channel_;
+  const uint32_t channel = next_channel_;
   next_channel_ = next_channel_ == kZDTMaxRelayChannel ? 1 : next_channel_ + 1;
-  // zero means "no token" to a Candidate, so it is never issued
-  do {
-    pairing.token = GenerateGuid();
-  } while (pairing.token == 0 || channels_by_token_.count(pairing.token) != 0);
-  pairing.created = clock::now();
-  pairing.last_traffic = pairing.created;
-  out.channel = pairing.channel;
-  out.token = pairing.token;
-  channels_by_token_[pairing.token] = pairing.channel;
-  pairings_[pairing.channel] = pairing;
+  Pairing pairing;
+  pairing.id = grant.pairing;
+  pairing.created = now;
+  pairing.last_traffic = now;
+  uint32_t limit = grant.limit_kbps;
+  if (config_.max_kbps_per_pairing != 0 &&
+      (limit == 0 || limit > config_.max_kbps_per_pairing)) {
+    limit = config_.max_kbps_per_pairing;
+  }
+  pairing.bytes_per_second = limit * 1000.0 / 8;
+  pairing.paid_until = now;
+  channels_by_id_[pairing.id] = channel;
+  pairings_[channel] = pairing;
   ZNET_METRIC(metrics_.allocations_total++);
-  ZNET_LOG_DEBUG("Relay: allocated channel {}", out.channel);
-  return Result::Success;
+  ZNET_LOG_DEBUG("Relay: opened channel {}, limit {} kbit/s", channel, limit);
+  return channel;
 }
 
-Result Relay::Free(uint32_t channel) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (pairings_.count(channel) == 0) {
-    return Result::PeerNotFound;
+bool Relay::Schedule(Pairing& pairing, size_t len, clock::time_point now,
+                     clock::time_point& due) {
+  due = now;
+  const double rate = pairing.bytes_per_second;
+  if (rate == 0) {
+    return true;
   }
-  Release(channel, "freed");
-  return Result::Success;
+  const auto burst = ToDuration(std::max(kBurstSeconds, kMinBurstBytes / rate));
+  const auto queue = ToDuration(std::max(kQueueSeconds, kMinQueueBytes / rate));
+  const auto paid = std::max(pairing.paid_until, now) +
+                    ToDuration(static_cast<double>(len) / rate);
+  due = std::max(now, paid - burst);
+  if (due - now > queue) {
+    return false;
+  }
+  pairing.paid_until = paid;
+  return true;
+}
+
+void Relay::SendDelayed(UDPSocket& socket, clock::time_point now) {
+  while (!delayed_.empty() && delayed_.begin()->first <= now) {
+    const Delayed& next = delayed_.begin()->second;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = pairings_.find(next.channel);
+    if (it != pairings_.end() && it->second.id == next.pairing) {
+      const Slot& to = it->second.slots[next.to];
+      socket.SendTo(AsSockaddr(to.address), to.length, next.data.data(),
+                    next.data.size());
+      ZNET_METRIC(metrics_.datagrams_relayed++);
+      ZNET_METRIC(metrics_.bytes_relayed += next.data.size());
+    }
+    delayed_bytes_ -= next.data.size();
+    delayed_.erase(delayed_.begin());
+  }
 }
 
 void Relay::Release(uint32_t channel, const char* why) {
   auto it = pairings_.find(channel);
   ZNET_LOG_DEBUG("Relay: channel {} released ({})", channel, why);
-  channels_by_token_.erase(it->second.token);
+  channels_by_id_.erase(it->second.id);
   pairings_.erase(it);
   ZNET_METRIC(metrics_.allocations_expired++);
 }
@@ -206,6 +275,22 @@ void Relay::OnForward(UDPSocket& socket, uint32_t channel, uint8_t* data,
     return;  // nowhere to go yet; the punch resends
   }
   pairing.last_traffic = now;
+  clock::time_point due;
+  if (!Schedule(pairing, len, now, due) ||
+      (due > now && delayed_bytes_ + len > kMaxDelayedBytes)) {
+    ZNET_METRIC(metrics_.datagrams_limited++);
+    return;
+  }
+  if (due > now) {
+    Delayed delayed;
+    delayed.channel = channel;
+    delayed.pairing = pairing.id;
+    delayed.to = 1 - slot;
+    delayed.data.assign(data, data + len);
+    delayed_.emplace(due, std::move(delayed));
+    delayed_bytes_ += len;
+    return;
+  }
   // header and all: the receiving peer routes by it
   socket.SendTo(AsSockaddr(other.address), other.length, data, len);
   ZNET_METRIC(metrics_.datagrams_relayed++);
@@ -215,39 +300,41 @@ void Relay::OnForward(UDPSocket& socket, uint32_t channel, uint8_t* data,
 void Relay::OnBind(UDPSocket& socket, const uint8_t* data, size_t len,
                    const sockaddr* from, SockLen from_len,
                    clock::time_point now) {
-  const uint64_t token = BindToken(data, len);
+  RelayToken token;
+  RelayGrant grant;
+  // the signature is checked outside the lock, so a flood of forged binds only
+  // costs this thread
+  const bool valid = ReadBind(data, len, token) &&
+                     config_.keys.Verify(token, config_.id,
+                                         std::chrono::system_clock::now(),
+                                         grant);
   std::lock_guard<std::mutex> lock(mutex_);
-  auto by_token = token != 0 ? channels_by_token_.find(token)
-                             : channels_by_token_.end();
-  if (by_token == channels_by_token_.end()) {
+  if (!valid) {
     ZNET_METRIC(metrics_.binds_refused++);
     return;
   }
-  Pairing& pairing = pairings_[by_token->second];
-  int slot = -1;
-  for (int i = 0; i < 2; i++) {
-    if (pairing.slots[i].length != 0 &&
-        SameEndpoint(AsSockaddr(pairing.slots[i].address), from)) {
-      slot = i;  // bound already; the reply was lost
-      break;
-    }
+  auto known = channels_by_id_.find(grant.pairing);
+  const uint32_t channel =
+      known != channels_by_id_.end() ? known->second : Open(grant, now);
+  if (channel == 0) {
+    ZNET_METRIC(metrics_.binds_refused++);
+    return;
   }
-  if (slot < 0) {
-    slot = pairing.slots[0].length == 0 ? 0
-           : pairing.slots[1].length == 0 ? 1
-                                          : -1;
-    if (slot < 0) {
-      ZNET_METRIC(metrics_.binds_refused++);
-      return;  // both sides are already here; a third is not a peer
-    }
-    Slot& bound = pairing.slots[slot];
-    std::memcpy(bound.address, from, static_cast<size_t>(from_len));
-    bound.length = from_len;
+  Pairing& pairing = pairings_[channel];
+  Slot& slot = pairing.slots[grant.side];
+  if (slot.length == 0) {
+    std::memcpy(slot.address, from, static_cast<size_t>(from_len));
+    slot.length = from_len;
     ZNET_METRIC(metrics_.binds_accepted++);
-    ZNET_LOG_DEBUG("Relay: channel {} bound side {}", pairing.channel, slot);
+    ZNET_LOG_DEBUG("Relay: channel {} bound side {}", channel, grant.side);
+  } else if (!SameEndpoint(AsSockaddr(slot.address), from)) {
+    // the side is taken; whoever comes second with its token is not the peer
+    ZNET_METRIC(metrics_.binds_refused++);
+    return;
   }
+  // answered every time, since the last answer may have been lost
   pairing.last_traffic = now;
-  const Buffer bound = internal::BuildRelayBound(pairing.token, pairing.channel);
+  const Buffer bound = internal::BuildRelayBound(token, channel);
   socket.SendTo(from, from_len, bound.data(), bound.size());
 }
 
@@ -268,7 +355,7 @@ void Relay::Expire(clock::time_point now) {
     const uint32_t channel = it->first;
     ++it;
     if (expired) {
-      Release(channel, bound ? "idle" : "never bound");
+      Release(channel, bound ? "idle" : "half bound");
     }
   }
 }
@@ -340,7 +427,16 @@ void TraversalServer::Stop() {
 void TraversalServer::Loop() {
   uint8_t buffer[ZNET_MAX_BUFFER_SIZE];
   auto last_sweep = clock::now();
+  bool ticking = false;
   while (!task_.IsStopRequested()) {
+    if (relay_) {
+      // before the next datagram is read, so none overtakes one that waited
+      relay_->SendDelayed(*socket_, clock::now());
+      if (relay_->delayed_.empty() == ticking) {
+        ticking = !ticking;
+        socket_->SetReceiveTimeout(ticking ? kDelayedTick : kRecvTimeout);
+      }
+    }
     size_t len = 0;
     sockaddr_storage from{};
     SockLen from_len = 0;

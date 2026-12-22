@@ -251,6 +251,8 @@ class Agent {
   std::vector<PunchInFlight> punches_;
   std::vector<Gathering> gathers_;
   std::unordered_map<std::string, Route> routes_;  // by RouteKey
+  // dead, but the application has not seen their last packets yet
+  std::vector<std::shared_ptr<PeerSession>> finishing_;
   std::atomic<size_t> session_count_{0};
 };
 

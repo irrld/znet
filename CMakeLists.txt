@@ -33,6 +33,9 @@ target_include_directories(cxxopts INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/
 # rendezvous server
 add_subdirectory(rendezvous-server)
 
+# the relay on its own, for brokers that run elsewhere
+add_subdirectory(traversal-server)
+
 # examples
 add_subdirectory(examples/basic/server)
 add_subdirectory(examples/basic/client)

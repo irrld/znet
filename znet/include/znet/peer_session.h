@@ -46,9 +46,9 @@ namespace znet {
  *
  * With a HandlerExecutor installed the packet handler runs on the executor's
  * thread instead. Those three setters stay legal from inside one: while a
- * batch is out the worker pulls nothing from the transport and touches none of
- * that state, so the two never overlap. Events are unaffected and still fire
- * on a network thread.
+ * batch is out the worker pulls nothing from the transport, and the setters
+ * wait for an encode in progress. Events are unaffected and still fire on a
+ * network thread.
  *
  * The class does not allow copy or move semantics to ensure each session
  * instance is unique.
@@ -159,11 +159,16 @@ class PeerSession {
 
   /**
    * @brief Installs the codec that frames and identifies this session's
-   *        packets. Set it in the connect event; it belongs to the
-   *        session's thread after that.
+   *        packets. Set it in the connect event, or from a packet handler to
+   *        change protocol phase; it belongs to the session's thread
+   *        otherwise.
+   *
+   * Waits for an encode in progress on another thread. Packets still queued
+   * are encoded with the new codec.
    */
   void SetCodec(std::shared_ptr<Codec> codec) {
-    pipeline_.SetCodec(std::move(codec));
+    // swapped rather than assigned, so the old one is destroyed past the wait
+    outbound_.WhileIdle([&]() { pipeline_.SwapCodec(codec); });
   }
 
   /**
@@ -175,7 +180,12 @@ class PeerSession {
    * leaves it in the transport, in order, until then.
    */
   void SetHandler(std::shared_ptr<PacketHandlerBase> handler) {
-    handler_ = std::move(handler);
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    // a handler still running on an executor may get here after its session was
+    // released, and installing one then would bring the cycle back for good
+    if (!handler_released_) {
+      handler_ = std::move(handler);
+    }
   }
 
   /**
@@ -196,15 +206,24 @@ class PeerSession {
   }
 
   /**
-   * @brief Whether a batch of packets is still out with the executor.
-   *
-   * Internal: the session's owner checks it before releasing the handler, so
-   * a release cannot race the thread dispatching into it. Always false with
-   * no executor installed.
+   * @brief Whether a batch of packets is still out with the executor. Always
+   *        false with no executor installed.
    */
   ZNET_NODISCARD bool HasPendingBatch() const {
     return batch_ != nullptr && batch_->pending();
   }
+
+  /**
+   * @brief Dispatches what a session had received before its peer hung up.
+   *
+   * Internal: the session's owner calls it every tick once the session is no
+   * longer alive, and announces the disconnect when it returns false. Without
+   * it, packets that were acknowledged would be lost: those that arrived while
+   * a batch was out, and those past what one Process() pass takes.
+   *
+   * @return whether the application still has packets coming.
+   */
+  bool FinishDispatch();
 
   /**
    * @brief Drops the packet handler.
@@ -220,9 +239,15 @@ class PeerSession {
    * So whoever owns a session releases its handler when finished with it, which
    * for a server is when the session leaves its map. Call it from the thread
    * that drives Process(), since that is the thread dispatching into the
-   * handler; the server does this from its worker.
+   * handler; the server does this from its worker. A batch still out with an
+   * executor keeps its own reference and finishes safely.
    */
-  void ReleaseHandler() { handler_.reset(); }
+  void ReleaseHandler() {
+    std::shared_ptr<PacketHandlerBase> released;  // destroyed past the lock
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    handler_released_ = true;
+    released.swap(handler_);
+  }
 
   /**
    * @brief Registers a callback fired when an idle session is sent to, so the
@@ -267,7 +292,7 @@ class PeerSession {
   }
 
   void SetOutCompression(CompressionType type) {
-    pipeline_.SetOutCompression(type);
+    outbound_.WhileIdle([&]() { pipeline_.SetOutCompression(type); });
     ZNET_LOG_INFO("Set out compression to {} for {}", GetCompressionTypeString(type), id_);
   }
 
@@ -411,14 +436,24 @@ class PeerSession {
   PortNumber remote_port_;
   ConnectionType connection_type_;
 
+  // guards the installing of a handler against its release, which an executor
+  // puts on different threads. Dispatch reads it unlocked: it only runs while
+  // no batch is out, and so while nobody installs one.
+  std::mutex handler_mutex_;
+  bool handler_released_ = false;
   std::shared_ptr<PacketHandlerBase> handler_;
   // both null unless the application asked for dispatch off the worker. The
   // batch outlives the session when one is in flight; see HandlerBatch.
   std::shared_ptr<HandlerExecutor> executor_;
   std::shared_ptr<detail::HandlerBatch> batch_;
+  // the peer went and received packets may still be waiting in the transport
+  bool owes_dispatch_ = false;
   std::unique_ptr<TransportLayer> transport_layer_;
-  // must stay above encryption_layer_, whose constructor installs the handshake
-  // codec through the session and so needs the pipeline already built. the
+  // the thread boundary on the send path: the queue, the encode claim and the
+  // rule for who takes it
+  OutboundQueue outbound_;
+  // must stay above encryption_layer_, as must outbound_: its constructor
+  // installs the handshake codec through the session, which needs both. the
   // reference it binds is not dereferenced until Encode/Decode.
   MessagePipeline pipeline_;
   EncryptionLayer encryption_layer_;
@@ -435,9 +470,6 @@ class PeerSession {
   std::shared_ptr<void> user_ptr_;
   Task task_;
 
-  // the thread boundary on the send path: the queue, the encode claim and the
-  // rule for who takes it
-  OutboundQueue outbound_;
 #if ZNET_ENABLE_METRICS
   // touched only by the thread that drives this session
   SessionMetrics metrics_;

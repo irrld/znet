@@ -42,14 +42,13 @@ PeerSession::PeerSession(std::shared_ptr<InetAddress> local_address,
       remote_address_(std::move(remote_address)),
       connection_type_(connection_type),
       transport_layer_(std::move(transport_layer)),
+      // the parameter, not options_, which is declared after this
+      outbound_(options.common.send_queue_capacity),
       pipeline_(encryption_layer_, id_),
       encryption_layer_(*this),
       options_(options),
       is_initiator_(is_initiator),
-      connect_time_(std::chrono::steady_clock::now()),
-      // the parameter, not options_, so this does not depend on declaration
-      // order between the two
-      outbound_(options.common.send_queue_capacity) {
+      connect_time_(std::chrono::steady_clock::now()) {
   pipeline_.SetCompressionThreshold(options_.common.compression_threshold);
   pipeline_.SetDumpOnDecodeFailure(options_.common.dump_on_decode_failure);
   // only the accepting side's options count; an initiator adopts whatever the
@@ -67,6 +66,9 @@ PeerSession::PeerSession(std::shared_ptr<InetAddress> local_address,
         if (!Process()) {
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+      }
+      while (!task_.IsStopRequested() && FinishDispatch()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     });
   }
@@ -87,6 +89,8 @@ bool PeerSession::Process() {
     return false;
   }
   transport_layer_->Update();
+  // the peer hung up just now, behind packets nobody has pulled yet
+  owes_dispatch_ = !IsAlive();
   bool worked = false;
   // a batch still out with the executor owns the handler and the decode side
   // of the pipeline, and the application may be installing a replacement for
@@ -109,6 +113,18 @@ bool PeerSession::Process() {
     transport_layer_->Flush();
   }
   return worked;
+}
+
+bool PeerSession::FinishDispatch() {
+  if (HasPendingBatch()) {
+    return true;
+  }
+  if (owes_dispatch_) {
+    bool worked = false;
+    ReceiveAndDispatch(&worked);
+    owes_dispatch_ = worked;
+  }
+  return owes_dispatch_ || HasPendingBatch();
 }
 
 void PeerSession::ReceiveAndDispatch(bool* worked) {

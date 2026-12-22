@@ -75,7 +75,13 @@ class HandlerBatch {
     return this;
   }
 
-  /** @brief Dispatches the batch. Runs on the executor's thread, once. */
+  /**
+   * @brief Dispatches the batch. Runs on the executor's thread, once.
+   *
+   * A handler that throws takes the rest of the batch with it, but still hands
+   * the batch back: the executor may well catch, and a session whose batch
+   * never returned would stop reading for good.
+   */
   void Run() {
     // an executor hands the callable across a thread boundary and so
     // synchronizes on its own, but this does not depend on it doing so.
@@ -88,22 +94,29 @@ class HandlerBatch {
     // is the last one left.
     std::shared_ptr<HandlerBatch> keep = std::move(self_);
     std::shared_ptr<PacketHandlerBase> handler = std::move(handler_);
+    // declared last, so it runs first: nothing may touch a member once it has,
+    // and `keep` may well be the last reference.
+    HandBack hand_back{*this};
     if (handler) {
       for (auto& packet : packets_) {
         handler->Handle(std::move(packet));
       }
     }
-    // the storage stays, so a steady stream of batches stops allocating
-    packets_.clear();
-    // releasing, so the worker that takes the batch back also sees whatever a
-    // handler installed on the session: a codec, a replacement handler, a
-    // compression setting.
-    pending_.store(false, std::memory_order_release);
-    // nothing may touch a member past here: `keep` dies with this scope and
-    // may well be the last reference.
   }
 
  private:
+  struct HandBack {
+    HandlerBatch& batch;
+    ~HandBack() {
+      // the storage stays, so a steady stream of batches stops allocating
+      batch.packets_.clear();
+      // releasing, so the worker that takes the batch back also sees whatever a
+      // handler installed on the session: a codec, a replacement handler, a
+      // compression setting.
+      batch.pending_.store(false, std::memory_order_release);
+    }
+  };
+
   std::vector<std::shared_ptr<Packet>> packets_;
   std::shared_ptr<PacketHandlerBase> handler_;
   std::shared_ptr<HandlerBatch> self_;

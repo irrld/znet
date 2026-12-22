@@ -43,7 +43,7 @@ namespace p2p {
 // bumped whenever the packets below change shape; the welcome carries it and
 // a client that disagrees fails at once instead of waiting for a name that
 // never comes
-ZNET_INLINE_CONSTEXPR uint8_t kRendezvousProtocolVersion = 2;
+ZNET_INLINE_CONSTEXPR uint8_t kRendezvousProtocolVersion = 3;
 
 // wire ids of the rendezvous protocol; plain PacketIds, usable directly with
 // Codec::Add()
@@ -107,7 +107,7 @@ inline bool ReadEndpoints(const std::shared_ptr<Buffer>& buffer,
   return true;
 }
 
-// type(1), address, and for a Relayed one its token(8); at most
+// type(1), address, and for a Relayed one its token(51); at most
 // kMaxCandidates of them. Public so a broker of your own can carry the same
 // type on its own packets.
 inline void WriteCandidates(const std::shared_ptr<Buffer>& buffer,
@@ -122,7 +122,7 @@ inline void WriteCandidates(const std::shared_ptr<Buffer>& buffer,
     buffer->WriteInt<uint8_t>(static_cast<uint8_t>(candidate.type));
     buffer->WriteInetAddress(*candidate.address);
     if (candidate.type == CandidateType::Relayed) {
-      buffer->WriteInt<uint64_t>(candidate.relay_token);
+      buffer->Write(candidate.relay_token.bytes.data(), kRelayTokenSize);
     }
   }
 }
@@ -147,7 +147,10 @@ inline bool ReadCandidates(const std::shared_ptr<Buffer>& buffer,
       return false;  // corrupt, or truncated into 0.0.0.0:0
     }
     if (candidate.type == CandidateType::Relayed) {
-      candidate.relay_token = buffer->ReadInt<uint64_t>();
+      if (buffer->readable_bytes() < kRelayTokenSize) {
+        return false;
+      }
+      buffer->Read(candidate.relay_token.bytes.data(), kRelayTokenSize);
     }
     out.push_back(std::move(candidate));
   }
