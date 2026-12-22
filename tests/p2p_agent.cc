@@ -116,6 +116,38 @@ TEST(P2PAgent, PunchesAsynchronouslyAndExchangesMessages) {
   b.Stop();
 }
 
+// the same two peers again right after they hung up, a rematch for example: the
+// session that was just closed must not pass for a new one
+TEST(P2PAgent, PunchesAgainRightAfterClosing) {
+  ASSERT_EQ(Init(), Result::Success);
+  p2p::AgentConfig config;
+  config.bind_address = "127.0.0.1";
+  p2p::Agent a{config};
+  p2p::Agent b{config};
+  ASSERT_EQ(a.Start(), Result::Success);
+  ASSERT_EQ(b.Start(), Result::Success);
+  std::shared_ptr<PeerSession> last;
+  for (uint64_t round = 1; round <= 5; round++) {
+    PunchOutcome at_a;
+    PunchOutcome at_b;
+    a.Punch(Offer({HostAddr(b)}, round, true), at_a.Callback());
+    b.Punch(Offer({HostAddr(a)}, round, false), at_b.Callback());
+    ASSERT_TRUE(WaitUntil(
+        [&]() { return at_a.done.load() && at_b.done.load(); }, 3000))
+        << "round " << round;
+    ASSERT_EQ(at_a.result, Result::Success);
+    ASSERT_EQ(at_b.result, Result::Success);
+    EXPECT_TRUE(at_a.Session()->IsAlive()) << "round " << round;
+    EXPECT_TRUE(at_b.Session()->IsAlive()) << "round " << round;
+    EXPECT_NE(at_a.Session(), last);
+    last = at_a.Session();
+    at_a.Session()->Close();
+    at_b.Session()->Close();
+  }
+  a.Stop();
+  b.Stop();
+}
+
 // an agent owns one socket for every peer, so rebinding it moves them together:
 // the peer re-paths each session by its connection id as the datagrams start
 // arriving from the new address.

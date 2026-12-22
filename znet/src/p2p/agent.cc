@@ -334,7 +334,8 @@ bool Agent::TickPunches() {
     pending_.clear();
   }
   // a punch toward a peer that already routes resolves with the live session,
-  // which is what a duplicate pairing amounts to. Only a public identity
+  // which is what a duplicate pairing amounts to. One that was just closed is
+  // still in there until ProcessSessions, and is no answer. Only a public identity
   // counts: two peers on different networks can share a private address,
   // and matching on one would hand the second punch the first peer's
   // session. A relayed one is not known until it binds, so it never matches
@@ -345,7 +346,7 @@ bool Agent::TickPunches() {
         continue;
       }
       auto it = routes_.find(RouteKey(*candidate.address, 0));
-      if (it != routes_.end()) {
+      if (it != routes_.end() && it->second.session->IsAlive()) {
         existing = &it->second;
         break;
       }

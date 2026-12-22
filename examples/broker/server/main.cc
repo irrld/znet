@@ -13,7 +13,7 @@
 // server takes. Peers connect over TCP and say hello with what they
 // gathered; every two of them are paired: one relay pairing is allocated
 // and each side gets an offer holding the other's candidates plus the
-// relayed one, the same token on both. Nothing else passes through here;
+// relayed one, with a token of its own. Nothing else passes through here;
 // the punch and the session run peer to peer, or through the relay.
 //
 

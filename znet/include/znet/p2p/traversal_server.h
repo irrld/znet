@@ -116,7 +116,7 @@ struct TraversalServerConfig {
  *        from, which is how Agent::Gather learns a socket's public mapping.
  *
  * This is znet's own STUN: a peer sends Reflect, the reflector replies with the
- * observed source address. A reply is padded larger than its question so the
+ * observed source address. A probe is padded larger than its answer so the
  * port cannot amplify, and a per-source throttle keeps it a low-rate path.
  *
  * Owned by a TraversalServer and driven from its thread; construct one through
